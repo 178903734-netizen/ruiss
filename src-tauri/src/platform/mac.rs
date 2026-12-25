@@ -222,6 +222,48 @@ pub fn last_injected_pos() -> Option<(i32, i32)> {
     }
 }
 
+/// 光标隐藏状态落盘标记：`hide_cursor` 成功后写 "hidden"，`show_cursor`
+/// 成功后写 "visible"（与 settings.json 同目录：~/Library/Application Support/com.ruiss.app）。
+/// CGDisplayHideCursor 的隐藏计数和 Windows 的 SetSystemCursor 一样是进程外的
+/// 系统状态，进程被强杀/崩溃不会自动还原；标记留在 "hidden" 说明上次没来得及
+/// 还回来，启动兜底才会补一次 CGDisplayShowCursor。
+/// 为什么不能每次启动都无条件 show：CGDisplayShowCursor 会把隐藏计数多减 1
+/// （SDK 头文件：Hide 是 +1，Show 是 -1 并在计数为 0 时显示光标），
+/// 正常退出后多减一次，下一次 hide 就不再隐藏 → 跨屏时 Mac 上出现双光标。
+/// 标记文件不存在 = 旧版本（不写标记）留下的状态，首次启动补一次 show。
+fn cursor_state_marker() -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|dir| dir.join("com.ruiss.app").join(".cursor-state"))
+}
+
+/// 写/删光标隐藏标记；失败只记日志（不影响光标本身）。
+fn write_cursor_state(hidden: bool) {
+    let Some(path) = cursor_state_marker() else {
+        return;
+    };
+    let result = if hidden {
+        std::fs::write(&path, b"hidden")
+    } else {
+        std::fs::write(&path, b"visible")
+    };
+    if let Err(e) = result {
+        log::warn!("[MAC-CURSOR] 光标状态标记写入失败(hidden={hidden}): {e}");
+    }
+}
+
+/// 启动兜底是否需要补一次 CGDisplayShowCursor：
+/// - 标记为 "hidden"：上次进程在隐藏状态下被强杀/崩溃 → 补一次；
+/// - 标记不存在：旧版本升级上来，首次启动补一次；
+/// - 标记为 "visible"：上次正常退出，光标状态本来就是可见的 → 不动计数。
+fn startup_needs_cursor_show() -> bool {
+    match cursor_state_marker() {
+        Some(path) => match std::fs::read_to_string(&path) {
+            Ok(state) => state.trim() == "hidden",
+            Err(_) => true, // 没有标记 = 旧版本，补一次
+        },
+        None => false,
+    }
+}
+
 /// 隐藏本机光标（跨屏期间源端光标"离开"本机屏幕，避免双光标）。
 /// 用 CGDisplayHideCursor 系统级隐藏——不挑光标在哪个窗口，且鼠标移动
 /// 不会自动重显（无需"移动补藏"，与 Windows 的 SetSystemCursor 对称）。
@@ -234,24 +276,39 @@ pub fn hide_cursor() {
             let disp = CGMainDisplayID();
             let err = CGDisplayHideCursor(disp);
             log::info!("[MAC-CURSOR] hide_cursor: CGDisplayHideCursor err={err}");
+            // 只在本进程真的藏过一次（调用成功）时留标记，启动兜底据此补偿
+            if err == 0 {
+                write_cursor_state(true);
+            }
         }
     }
 }
 
 /// 恢复显示本机光标（幂等：仅 true→false 时调一次 CGDisplayShowCursor，
-/// 与 hide_cursor 严格配对一次）。
+/// 与 hide_cursor 严格配对一次）；启动时另做一次兜底（见 startup_needs_cursor_show）。
 pub fn show_cursor() {
-    // 兼容从旧版本升级：旧进程若在断开光标关联时异常退出，首次启动时恢复一次。
-    if !CURSOR_STARTUP_REASSOCIATED.swap(true, Ordering::SeqCst) {
-        allow_background_cursor_control();
+    let first_restore = !CURSOR_STARTUP_REASSOCIATED.swap(true, Ordering::SeqCst);
+    let was_hidden = CURSOR_HIDDEN.swap(false, Ordering::SeqCst);
+    // 启动兜底：旧进程若在断开光标关联时异常退出，首次启动时恢复一次。
+    let leftover = first_restore && startup_needs_cursor_show();
+    if !was_hidden && !leftover && !first_restore {
+        return;
+    }
+
+    allow_background_cursor_control(); // show 同样要求前台，先开后台权限
+    if first_restore {
         let _ = unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
     }
-    if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
-        allow_background_cursor_control(); // show 同样要求前台，先开后台权限
+    if was_hidden || leftover {
         unsafe {
             let disp = CGMainDisplayID();
             let err = CGDisplayShowCursor(disp);
-            log::info!("[MAC-CURSOR] show_cursor: CGDisplayShowCursor err={err}");
+            log::info!(
+                "[MAC-CURSOR] show_cursor: CGDisplayShowCursor err={err} (hidden={was_hidden}, startup_leftover={leftover})"
+            );
+            if err == 0 {
+                write_cursor_state(false);
+            }
         }
     }
 }

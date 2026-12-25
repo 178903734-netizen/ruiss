@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## 2026-12-25 — 光标残留根因修复（Windows 逐项像素兜底 / macOS 启动兜底）
+
+- Windows `show_cursor()` 在 `SPI_SETCURSORS` 之后增加逐项像素兜底：读每个系统光标
+  位图的可见像素数，可见像素 ≤ 1（透明残留）就用 `%WINDIR%\cursors` 的系统光标文件
+  `SetSystemCursor` 显式换回。根因是默认 Windows 方案的注册表 `IBeam` / `Crosshair`
+  是空字符串，`SPI_SETCURSORS` 刷不回来——实测重启后箭头/忙碌/手型都好了，唯独输入框
+  里的文本光标可见像素仍为 0。
+- 兜底覆盖 `hide_cursor` 替换的 5 个光标 id（箭头/文本/忙碌/手型/后台忙）+ 十字；
+  像素读不到（-1）时不动该光标，避免误伤用户自定义方案。
+- `show_cursor()` 在进程启动时本来就会被无条件调用（`lib.rs` setup），所以强杀
+  `ruiss.exe` 后重新启动也会走这套兜底，不再需要手动跑恢复脚本。
+- macOS 对称补启动兜底：跨屏隐藏光标时在 `~/Library/Application Support/com.ruiss.app/.cursor-state`
+  留标记（hide 成功写 `hidden`，show 成功写 `visible`）。启动时标记为 `hidden`
+  （上次进程在隐藏状态被强杀）或标记不存在（旧版本升级上来）才补一次
+  `CGDisplayShowCursor`；正常退出后的启动不动隐藏计数，避免把计数多减 1
+  导致之后 `hide_cursor` 失效（跨屏时 Mac 上出现双光标）。
+
 ## 2026-10-29 — 跨屏死锁自愈（控制租约）
 
 - 跨屏期间双向每秒发送一次控制租约心跳（`ControlKeepAlive`）。此前只有「握手 3 秒

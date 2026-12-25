@@ -56,7 +56,9 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             setup_tray(app)?;
-            // 启动兜底：恢复上次可能残留的光标状态（Ruiss 被强杀后光标计数可能仍为负）
+            // 启动兜底：恢复上次可能残留的光标状态（Ruiss 被强杀后光标计数可能仍为负）。
+            // Windows 上 show_cursor 还会做逐项像素兜底（注册表为空的 IBeam/Crosshair
+            // 光靠 SPI_SETCURSORS 刷不回来）；Mac 上会无条件把光标显示切回来。
             platform::show_cursor();
 
             let injector = Arc::new(platform::InputInjector::new());

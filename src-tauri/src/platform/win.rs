@@ -13,6 +13,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, MaybeUninit};
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -27,8 +29,9 @@ use windows::Win32::Foundation::{
     POINT, POINTL, SIZE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, GetSysColor, ReleaseDC,
-    SelectObject, HBRUSH, HGDIOBJ, SYS_COLOR_INDEX,
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    GetObjectW, GetSysColor, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    DIB_RGB_COLORS, HBRUSH, HBITMAP, HGDIOBJ, SYS_COLOR_INDEX,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA,
@@ -65,11 +68,12 @@ use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateCursor, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, DrawIconEx, GetCursorPos, GetMessageW, GetSystemMetrics, PostThreadMessageW,
-    RegisterClassW, SetCursorPos, SetLayeredWindowAttributes, SetSystemCursor, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
-    DI_NORMAL, HCURSOR, HICON, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED,
+    CallNextHookEx, CopyIcon, CreateCursor, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DispatchMessageW, DrawIconEx, GetCursorPos, GetIconInfo, GetMessageW,
+    GetSystemMetrics, LoadCursorFromFileW, LoadCursorW, PostThreadMessageW, RegisterClassW,
+    SetCursorPos, SetLayeredWindowAttributes, SetSystemCursor, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, DI_NORMAL,
+    HCURSOR, HICON, ICONINFO, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED,
     LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, SPI_SETCURSORS, SW_HIDE, SW_SHOWNA,
     SYSTEM_CURSOR_ID, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_KEYBOARD_LL, WH_MOUSE_LL,
     WM_CLIPBOARDUPDATE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -703,7 +707,8 @@ pub fn hide_cursor() {
     log::info!("已隐藏光标（SetSystemCursor 替换为透明图标）");
 }
 
-/// 恢复显示本机光标 — SPI_SETCURSORS 从注册表重新加载所有系统光标。
+/// 恢复显示本机光标 — SPI_SETCURSORS 从注册表重新加载所有系统光标，
+/// 再做逐项像素兜底（注册表里为空的 IBeam/Crosshair 光 SPI 刷不回来）。
 /// 无条件执行（不检查 CURSOR_SUPPRESS）：即使上次运行崩溃/被强杀导致
 /// 系统光标停留在透明状态，本次启动调用也能恢复。
 pub fn show_cursor() {
@@ -723,7 +728,185 @@ pub fn show_cursor() {
         );
     }
 
-    log::info!("已恢复光标（SPI_SETCURSORS 从注册表重载）");
+    // 逐项兜底：SPI_SETCURSORS 对注册表里是空字符串的光标项（默认方案里的
+    // IBeam / Crosshair）刷不回来，实测文本光标可见像素仍为 0 → 显式恢复。
+    let repaired = repair_invisible_cursors();
+    if repaired.is_empty() {
+        log::info!("已恢复光标（SPI_SETCURSORS 从注册表重载）");
+    } else {
+        log::info!("已恢复光标（SPI_SETCURSORS + 像素兜底显式恢复 {repaired:?}）");
+    }
+}
+
+/// 逐项像素兜底的恢复表：系统光标 id → `%WINDIR%\cursors` 下的系统自带光标文件。
+/// 覆盖 hide_cursor 替换的 5 个 id（32512/32513/32514/32649/32650），外加
+/// OCR_CROSS(32515)：默认 Windows 方案里注册表 Crosshair 也是空串，同样刷不回来。
+const CURSOR_REPAIR_TABLE: [(u32, &str); 6] = [
+    (32512, "aero_arrow.cur"),   // OCR_NORMAL      — 箭头
+    (32513, "beam_r.cur"),       // OCR_IBEAM       — 文本选择
+    (32514, "aero_busy.ani"),    // OCR_WAIT        — 忙碌（纯转圈）
+    (32649, "aero_link.cur"),    // OCR_HAND        — 手型（链接悬停）
+    (32650, "aero_working.ani"), // OCR_APPSTARTING — 后台忙（转圈+箭头）
+    (32515, "cross_r.cur"),      // OCR_CROSS       — 十字
+];
+
+/// 把 HBITMAP 按 32 位 BGRA 自上而下读进 `buf`，返回读到的行数（0 = 失败）。
+unsafe fn read_bitmap_bgra(hbm: HBITMAP, w: i32, h: i32, buf: &mut [u8]) -> i32 {
+    let mut bi = BITMAPINFO::default();
+    bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h; // 负高度 = 自上而下
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = 0; // BI_RGB
+    let dc = GetDC(None);
+    let lines = GetDIBits(
+        dc,
+        hbm,
+        0,
+        h as u32,
+        Some(buf.as_mut_ptr() as *mut c_void),
+        &mut bi,
+        DIB_RGB_COLORS,
+    );
+    ReleaseDC(None, dc);
+    lines
+}
+
+/// 清理 GetIconInfo 交出来的两份位图（调用方负责，GetIconInfo 不会回收）。
+unsafe fn free_icon_bitmaps(info: &ICONINFO) {
+    if !info.hbmColor.is_invalid() {
+        let _ = DeleteObject(info.hbmColor);
+    }
+    if !info.hbmMask.is_invalid() {
+        let _ = DeleteObject(info.hbmMask);
+    }
+}
+
+/// 读系统光标当前位图的可见像素数：0/1 = 事实上看不见（被透明图替换过），
+/// -1 = 读不到（按「不处理」对待，避免误伤用户自定义的光标方案）。
+fn cursor_visible_pixels(id: u32) -> i32 {
+    unsafe {
+        // 标准系统光标把 id 当资源名传（MAKEINTRESOURCE）。
+        let Ok(hicon) = LoadCursorW(HINSTANCE::default(), PCWSTR(id as usize as *const u16)) else {
+            return -1;
+        };
+        let mut info = ICONINFO::default();
+        // HCURSOR 与 HICON 是同一句柄类型，GetIconInfo 的签名要 HICON。
+        if GetIconInfo(HICON(hicon.0), &mut info).is_err() {
+            return -1;
+        }
+
+        // 彩色光标（32 位 ARGB）：alpha != 0 的像素才算看得见。
+        if !info.hbmColor.is_invalid() {
+            let mut bmp = BITMAP::default();
+            let got = GetObjectW(
+                info.hbmColor,
+                size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut _ as *mut c_void),
+            );
+            let (w, h) = (bmp.bmWidth, bmp.bmHeight);
+            if got == 0 || w <= 0 || h <= 0 || w > 256 || h > 256 {
+                free_icon_bitmaps(&info);
+                return -1;
+            }
+            let mut buf = vec![0u8; w as usize * h as usize * 4];
+            let lines = read_bitmap_bgra(info.hbmColor, w, h, &mut buf);
+            free_icon_bitmaps(&info);
+            if lines == 0 {
+                return -1;
+            }
+            return buf.chunks_exact(4).filter(|px| px[3] != 0).count() as i32;
+        }
+
+        // 单色光标（CreateCursor 造出来的透明光标就是这种，hbmColor 为空）：
+        // hbmMask 高 = 2×光标高，上半是 AND 掩码、下半是 XOR 掩码。
+        if info.hbmMask.is_invalid() {
+            return -1;
+        }
+        let mut mask = BITMAP::default();
+        let got = GetObjectW(
+            info.hbmMask,
+            size_of::<BITMAP>() as i32,
+            Some(&mut mask as *mut _ as *mut c_void),
+        );
+        let (w, h) = (mask.bmWidth, mask.bmHeight);
+        if got == 0 || w <= 0 || h <= 0 || w > 256 || h > 512 {
+            free_icon_bitmaps(&info);
+            return -1;
+        }
+        let mut buf = vec![0u8; w as usize * h as usize * 4];
+        let lines = read_bitmap_bgra(info.hbmMask, w, h, &mut buf);
+        free_icon_bitmaps(&info);
+        if lines == 0 {
+            return -1;
+        }
+        // 行主序 BGRA 是同一套内存布局，逐像素按下标读（与下标布局无关）。
+        let half = h / 2;
+        let px = |x: i32, y: i32, ch: usize| -> u8 {
+            buf[((y * w + x) as usize) * 4 + ch]
+        };
+        let mut visible = 0;
+        for y in half..h {
+            for x in 0..w {
+                if px(x, y, 0) != 0 || px(x, y, 1) != 0 || px(x, y, 2) != 0 {
+                    visible += 1; // XOR != 0 → 画出来的像素
+                }
+            }
+        }
+        for y in 0..half {
+            for x in 0..w {
+                if px(x, y, 0) == 0 {
+                    visible += 1; // AND == 0 → 不透明的像素
+                }
+            }
+        }
+        visible
+    }
+}
+
+/// 用系统自带光标文件显式 SetSystemCursor 换回一个仍不可见的光标。
+fn restore_cursor_from_system_file(id: u32, file: &str) -> bool {
+    let win_dir = std::env::var_os("WINDIR")
+        .or_else(|| std::env::var_os("SystemRoot"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let path = win_dir.join("cursors").join(file);
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let Ok(src) = LoadCursorFromFileW(PCWSTR(wide.as_ptr())) else {
+            return false;
+        };
+        // SetSystemCursor 会销毁传入的句柄，必须给一份副本（CopyIcon 返回 HICON，转回 HCURSOR）。
+        let Ok(copy) = CopyIcon(HICON(src.0)) else {
+            return false;
+        };
+        SetSystemCursor(HCURSOR(copy.0), SYSTEM_CURSOR_ID(id)).is_ok()
+    }
+}
+
+/// 逐项像素兜底：遍历被替换过的系统光标，可见像素 ≤ 1（事实上的透明残留）
+/// 就用 `%WINDIR%\cursors` 里的系统光标文件显式换回。返回被修好的光标 id。
+/// 调用点：show_cursor（跨屏归还后）以及启动时的首次 show_cursor（强杀后残留）。
+pub fn repair_invisible_cursors() -> Vec<u32> {
+    let mut repaired = Vec::new();
+    for (id, file) in CURSOR_REPAIR_TABLE {
+        let visible = cursor_visible_pixels(id);
+        if !(0..=1).contains(&visible) {
+            continue; // >1 正常；-1 读不到 → 不动它
+        }
+        if restore_cursor_from_system_file(id, file) {
+            log::info!("光标兜底：id {id} 可见像素 {visible} → 用 {file} 显式恢复");
+            repaired.push(id);
+        } else {
+            log::warn!("光标兜底：id {id} 可见像素 {visible}，用 {file} 恢复失败");
+        }
+    }
+    repaired
 }
 
 /// SetSystemCursor 是系统级替换，无需补藏。保留空实现兼容外部调用。
