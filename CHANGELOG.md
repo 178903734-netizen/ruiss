@@ -1,5 +1,29 @@
 # CHANGELOG
 
+## 2026-12-26 — 修复 Windows `ruiss.exe` 随机崩溃（剪贴板 "PNG" 读取 memcpy 越界）
+
+- 现象：Windows 上 Ruiss 用着用着无提示退出。Application 日志 `Application Error 0xc0000005`，
+  模块 `msvcrt.dll` 偏移 `0x74580`（= `memcpy+0x1c0`），WER 故障桶 `1907396959360191282`；
+  12-25 两次（10:18 / 21:23）、12-26 一次（11:26）完全同签名。
+- 根因（用自建调试器附加到运行中的 ruiss 抓到调用栈 + minidump）：
+  崩溃线程是 `start_clipboard_watcher` 的剪贴板监听窗口线程，
+  `DispatchMessageW → clip_wnd_proc → read_inner → read_global_bytes`
+  读剪贴板注册格式 “PNG” 时，`GlobalSize(hgl)` 返回 0x11FA5D，但该 HGLOBAL 从
+  `ptr+0xDF010` 起已不可读；`from_raw_parts(ptr, GlobalSize)` 后 `to_vec()` 的
+  `memcpy` 读越界 → 0xc0000005 杀进程。与 12-25 的光标兜底改动无关。
+- 修复（`platform/win.rs`）：
+  - 新增 `copy_readable_block`：按声称长度申请缓冲后，**分块 `ReadProcessMemory`**
+    （读自己进程）实际拷字节；遇到不可读页只会失败 → 返回 None 并 `log::warn!`，
+    读不满就丢弃整块，绝不把不可信长度交给 memcpy。单块上限 256 MiB。
+  - `read_global_bytes` / `read_global_string` / `dib_to_png` 全部走
+    `read_hglobal_bytes`（GlobalLock → GlobalSize → copy_readable_block → GlobalUnlock）；
+    `read_global_string` 改成先按字节安全拷出再解 UTF-16，不再把不可信指针当 `&[u16]`。
+  - 顺带修 `repair_invisible_cursors`：`LoadCursorFromFileW` 的光标句柄此前从不释放，
+    每次像素兜底泄漏 1 个/光标 → 补 `DestroyCursor`。
+- 回归测试：`hglobal_reader_copies_exact_bytes_and_utf16_text`（字节/中文 UTF-16 读回）、
+  `copy_readable_block_refuses_unreadable_tail`（VirtualAlloc 提交→反提交，模拟
+  “GlobalSize 声称范围内有不可读页”必须返回 None 不崩）。
+
 ## 2026-12-25 — 光标残留根因修复（Windows 逐项像素兜底 / macOS 启动兜底）
 
 - Windows `show_cursor()` 在 `SPI_SETCURSORS` 之后增加逐项像素兜底：读每个系统光标

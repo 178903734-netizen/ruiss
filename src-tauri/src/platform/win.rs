@@ -42,15 +42,16 @@ use windows::Win32::System::DataExchange::{
     GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
     RemoveClipboardFormatListener, SetClipboardData,
 };
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, OleInitialize, OleUninitialize,
     RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_DIB, CF_HDROP, CF_UNICODETEXT,
     DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SendInput, SetCapture, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -68,8 +69,8 @@ use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CopyIcon, CreateCursor, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DispatchMessageW, DrawIconEx, GetCursorPos, GetIconInfo, GetMessageW,
+    CallNextHookEx, CopyIcon, CreateCursor, CreateWindowExW, DefWindowProcW, DestroyCursor,
+    DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, GetCursorPos, GetIconInfo, GetMessageW,
     GetSystemMetrics, LoadCursorFromFileW, LoadCursorW, PostThreadMessageW, RegisterClassW,
     SetCursorPos, SetLayeredWindowAttributes, SetSystemCursor, SetWindowsHookExW, ShowWindow,
     SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, DI_NORMAL,
@@ -882,7 +883,10 @@ fn restore_cursor_from_system_file(id: u32, file: &str) -> bool {
             return false;
         };
         // SetSystemCursor 会销毁传入的句柄，必须给一份副本（CopyIcon 返回 HICON，转回 HCURSOR）。
-        let Ok(copy) = CopyIcon(HICON(src.0)) else {
+        let copy = CopyIcon(HICON(src.0));
+        // LoadCursorFromFileW 建的光标句柄由调用方负责销毁（此前漏了，每次兜底泄漏 1 个）。
+        let _ = DestroyCursor(src);
+        let Ok(copy) = copy else {
             return false;
         };
         SetSystemCursor(HCURSOR(copy.0), SYSTEM_CURSOR_ID(id)).is_ok()
@@ -1513,48 +1517,87 @@ unsafe fn read_hdrop(hdrop: *mut c_void) -> Option<Vec<String>> {
     Some(files)
 }
 
-/// 读取全局内存为字节 Vec。
-unsafe fn read_global_bytes(h: *mut c_void) -> Option<Vec<u8>> {
-    let hgl = HGLOBAL(h);
-    let ptr = GlobalLock(hgl);
-    if ptr.is_null() {
+/// 剪贴板 HGLOBAL 单块最多读多少字节（与图片解码上限一致）。
+const MAX_HGLOBAL_READ: usize = 256 * 1024 * 1024;
+
+/// 从 `ptr` 起按 `claimed` 字节做一次“不会崩”的拷贝：分块 ReadProcessMemory（读自己进程），
+/// 遇到不可读页只会失败并返回 None，不会像 memcpy 那样把进程带走。
+/// 只有整块 `claimed` 字节都能读到才返回 Some，读到多少算多少的“半截数据”一律丢弃。
+unsafe fn copy_readable_block(ptr: *const c_void, claimed: usize) -> Option<Vec<u8>> {
+    if ptr.is_null() || claimed == 0 || claimed > MAX_HGLOBAL_READ {
         return None;
     }
-    let size = windows::Win32::System::Memory::GlobalSize(hgl);
-    let slice = std::slice::from_raw_parts(ptr as *const u8, size);
-    let data = slice.to_vec();
-    let _ = GlobalUnlock(hgl);
-    Some(data)
+    let mut buf: Vec<u8> = vec![0u8; claimed];
+    let proc = GetCurrentProcess();
+    let mut read = 0usize;
+    while read < claimed {
+        let want = (claimed - read).min(1 << 20);
+        let mut got = 0usize;
+        let ok = ReadProcessMemory(
+            proc,
+            (ptr as *const u8).add(read) as *const c_void,
+            buf[read..].as_mut_ptr() as *mut c_void,
+            want,
+            Some(&mut got),
+        )
+        .is_ok();
+        if !ok || got == 0 {
+            break;
+        }
+        read += got;
+    }
+    if read == claimed {
+        Some(buf)
+    } else {
+        log::warn!(
+            "[CLIPBOARD] HGLOBAL 声称 {claimed} 字节但只有 {read} 字节可读，丢弃该块（GlobalSize 越界保护）"
+        );
+        None
+    }
 }
 
-/// 读取全局内存为 UTF-16 String。
-unsafe fn read_global_string(h: *mut c_void) -> Option<String> {
+/// 从剪贴板 HGLOBAL 安全拷出字节副本。
+///
+/// 不能直接 `from_raw_parts(GlobalLock(h), GlobalSize(h))` + `to_vec()`：
+/// 2026-12-26 的崩溃（Windows Application Error 0xc0000005 @ msvcrt!memcpy+0x1c0，
+/// 栈：clip_wnd_proc → read_inner → 本函数）里 `GlobalSize` 返回 0x11FA5D，
+/// 但该块只到 +0xDF010 就已不可读，memcpy 读越界直接杀掉进程
+/// （12-25 的两次崩溃是同一故障桶 1907396959360191282）。
+/// 这里改成先按 GlobalSize 申请、再用 ReadProcessMemory 分块拷；
+/// 拿不满就丢弃该块，绝不把不可信长度交给 memcpy。
+unsafe fn read_hglobal_bytes(h: *mut c_void) -> Option<Vec<u8>> {
     let hgl = HGLOBAL(h);
     let ptr = GlobalLock(hgl);
     if ptr.is_null() {
         return None;
     }
-    let size = windows::Win32::System::Memory::GlobalSize(hgl);
-    let u16_len = size / 2;
-    let slice = std::slice::from_raw_parts(ptr as *const u16, u16_len);
-    let end = slice.iter().position(|&c| c == 0).unwrap_or(u16_len);
-    let s = String::from_utf16_lossy(&slice[..end]);
+    let claimed = GlobalSize(hgl);
+    let data = copy_readable_block(ptr, claimed);
     let _ = GlobalUnlock(hgl);
-    Some(s)
+    data
+}
+
+/// 读取全局内存为字节 Vec。
+unsafe fn read_global_bytes(h: *mut c_void) -> Option<Vec<u8>> {
+    read_hglobal_bytes(h)
+}
+
+/// 读取全局内存为 UTF-16 String（先按字节安全拷出，再按 u16 解码，避免把不可信指针
+/// 直接当成 &[u16] 去解引用）。
+unsafe fn read_global_string(h: *mut c_void) -> Option<String> {
+    let bytes = read_hglobal_bytes(h)?;
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    Some(String::from_utf16_lossy(&units[..end]))
 }
 
 /// CF_DIB（BITMAPINFOHEADER + 像素）→ PNG 字节。
 unsafe fn dib_to_png(h: *mut c_void) -> Option<Vec<u8>> {
-    let hgl = HGLOBAL(h);
-    let ptr = GlobalLock(hgl);
-    if ptr.is_null() {
-        return None;
-    }
-    let size = windows::Win32::System::Memory::GlobalSize(hgl);
-    let data = std::slice::from_raw_parts(ptr as *const u8, size);
-    let png = dib_bytes_to_png(data);
-    let _ = GlobalUnlock(hgl);
-    png
+    let data = read_hglobal_bytes(h)?;
+    dib_bytes_to_png(&data)
 }
 
 /// BITMAPINFOHEADER(40B) + 像素 → PNG。
@@ -2684,6 +2727,64 @@ mod tests {
             let dib = png_to_dib(&bytes).unwrap();
             assert_eq!(&dib[40..], *expected, "{color:?}");
             assert!(png_to_dib(&bytes[..bytes.len() / 2]).is_none());
+        }
+    }
+
+    #[test]
+    fn hglobal_reader_copies_exact_bytes_and_utf16_text() {
+        unsafe {
+            // 字节块：GlobalSize 与实际一致 → 原样读出
+            let payload: [u8; 5] = [1, 2, 3, 4, 5];
+            let h = GlobalAlloc(GMEM_MOVEABLE, payload.len()).unwrap();
+            let p = GlobalLock(h);
+            assert!(!p.is_null());
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), p as *mut u8, payload.len());
+            let _ = GlobalUnlock(h);
+            assert_eq!(
+                read_hglobal_bytes(h.0 as *mut c_void).as_deref(),
+                Some(&payload[..])
+            );
+            let _ = windows::Win32::Foundation::GlobalFree(h);
+
+            // UTF-16 文本（含中文），遇 0 截断
+            let text: Vec<u16> = "粘贴板 clipboard"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let h = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2).unwrap();
+            let p = GlobalLock(h);
+            assert!(!p.is_null());
+            std::ptr::copy_nonoverlapping(text.as_ptr() as *const u8, p as *mut u8, text.len() * 2);
+            let _ = GlobalUnlock(h);
+            assert_eq!(
+                read_global_string(h.0 as *mut c_void).as_deref(),
+                Some("粘贴板 clipboard")
+            );
+            let _ = windows::Win32::Foundation::GlobalFree(h);
+        }
+    }
+
+    #[test]
+    fn copy_readable_block_refuses_unreadable_tail() {
+        // 2026-12-26 崩溃：GlobalSize 声称 0x11FA5D，但块后半段不可读 → memcpy 读越界 0xc0000005。
+        // 修复后同样条件下必须“安全失败”而不是崩。
+        use windows::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_READWRITE,
+        };
+        unsafe {
+            let p = VirtualAlloc(None, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p.is_null());
+            // 已提交可读 → 正常拷出
+            assert_eq!(copy_readable_block(p, 4096).map(|v| v.len()), Some(4096));
+            // 反提交（= 声称范围内有不可读页）→ 必须返回 None，不能崩
+            assert!(VirtualFree(p, 4096, MEM_DECOMMIT).is_ok());
+            assert!(copy_readable_block(p, 4096).is_none());
+            let _ = VirtualFree(p, 0, MEM_RELEASE);
+            // 空指针 / 0 / 超上限 → None
+            assert!(copy_readable_block(std::ptr::null(), 16).is_none());
+            assert!(copy_readable_block(p, 0).is_none());
+            assert!(copy_readable_block(p, usize::MAX).is_none());
         }
     }
 
