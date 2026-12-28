@@ -134,6 +134,14 @@ pub enum Payload {
     ClipboardFileRequest {
         id: String,
     },
+    /// 外部暂停/恢复剪贴板同步（本机控制端口发起，两端一起生效）。
+    /// 发起端发 ack=false；接收端应用后回 ack=true 确认（发起端据此更新对端状态）。
+    /// 旧版对端不认识本变体会反序列化失败并断链，两端必须同版本升级。
+    ClipboardPause {
+        on: bool,
+        #[serde(default)]
+        ack: bool,
+    },
     /// 心跳（保活 + 角色仲裁）
     Heartbeat {
         seq: u64,
@@ -280,6 +288,23 @@ pub enum Payload {
     },
 }
 
+impl Payload {
+    /// 是否属于"写入本机剪贴板"的同步内容。外部暂停期间路由层整条丢弃，
+    /// 保证暂停时收发双向都停（文件传输消息不在此列，不受影响）。
+    pub fn is_clipboard_sync(&self) -> bool {
+        matches!(
+            self,
+            Payload::ClipboardText { .. }
+                | Payload::ClipboardImage { .. }
+                | Payload::ClipboardImageStart { .. }
+                | Payload::ClipboardImageChunk { .. }
+                | Payload::ClipboardImageEnd { .. }
+                | Payload::ClipboardClear
+                | Payload::ClipboardFiles { .. }
+        )
+    }
+}
+
 /// 便捷构造。
 impl Message {
     pub fn event(from: &str, payload: Payload) -> Self {
@@ -367,6 +392,43 @@ mod file_protocol_tests {
                 app_version: None,
             }
         );
+    }
+
+    #[test]
+    fn clipboard_pause_round_trips_and_defaults_ack_to_false() {
+        let pause = Payload::ClipboardPause {
+            on: true,
+            ack: false,
+        };
+        let json = serde_json::to_string(&pause).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"clipboard_pause","on":true,"ack":false}"#
+        );
+        let decoded: Payload = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, pause);
+
+        // 旧写法（不发 ack 字段）= 发起端指令，不能当成确认。
+        let decoded: Payload =
+            serde_json::from_str(r#"{"type":"clipboard_pause","on":false}"#).unwrap();
+        assert_eq!(
+            decoded,
+            Payload::ClipboardPause {
+                on: false,
+                ack: false
+            }
+        );
+        assert!(Payload::ClipboardPause {
+            on: true,
+            ack: true
+        }
+        .is_clipboard_sync()
+            == false);
+        assert!(Payload::ClipboardText {
+            id: String::new(),
+            text: "x".into()
+        }
+        .is_clipboard_sync());
     }
 
     #[test]

@@ -2600,28 +2600,41 @@ pub fn start_clipboard_watcher(
                 lpszMenuName: PCWSTR::null(),
                 lpszClassName: class,
             };
-            let _ = RegisterClassW(&wc);
-            // 记录线程 id，stop 时用 PostThreadMessageW 唤醒 GetMessageW
-            let hwnd = CreateWindowExW(
-                WS_EX_NOACTIVATE,
-                class,
-                w!("ruiss-clip"),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                hinst,
-                None,
-            );
-            let hwnd = match hwnd {
-                Ok(h) => h,
-                Err(_) => {
-                    let _ = ready_tx.send(0);
-                    return;
+            // 记录线程 id，stop 时用 PostThreadMessageW 唤醒 GetMessageW。
+            // 暂停→立即恢复会紧接着重启监听：上一轮线程退出时要 UnregisterClassW，
+            // 注销若恰好落在本轮 RegisterClassW 与 CreateWindowExW 之间，首次建窗会失败。
+            // 窗口类已存在时 RegisterClassW 返回 ERROR_CLASS_ALREADY_EXISTS（忽略即可），
+            // 所以建窗失败就重试几次。
+            let mut hwnd = None;
+            for attempt in 0..20 {
+                let _ = RegisterClassW(&wc);
+                match CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    class,
+                    w!("ruiss-clip"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                ) {
+                    Ok(h) => {
+                        hwnd = Some(h);
+                        break;
+                    }
+                    Err(_) if attempt < 19 => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(_) => {}
                 }
+            }
+            let Some(hwnd) = hwnd else {
+                let _ = ready_tx.send(0);
+                return;
             };
             let _ = AddClipboardFormatListener(hwnd);
             let _ = ready_tx.send(GetCurrentThreadId());
@@ -2641,6 +2654,9 @@ pub fn start_clipboard_watcher(
     });
 
     let tid = ready_rx.recv().unwrap_or(0);
+    if tid == 0 {
+        log::warn!("[CLIPBOARD] 剪贴板监听窗口创建失败，本次监听未生效");
+    }
     ClipboardWatcherHandle {
         stop: Some(Box::new(move || {
             if tid != 0 {

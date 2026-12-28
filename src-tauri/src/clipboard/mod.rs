@@ -151,24 +151,39 @@ impl ClipboardSync {
 pub fn handle_remote(payload: &Payload, file_receiver: &FileReceiver, net: &NetHandle, name: &str) {
     match payload {
         Payload::ClipboardText { id, text } => {
-            if id.is_empty() {
+            let accepted = if id.is_empty() {
                 file_receiver.invalidate_clipboard_revision();
+                true
+            } else {
+                file_receiver.begin_clipboard_revision(id)
+            };
+            if accepted {
                 platform::clipboard_write_text(text);
-            } else if file_receiver.begin_clipboard_revision(id) {
-                platform::clipboard_write_text(text);
+                log::info!(
+                    "[CLIPBOARD] 收到对端文本 {} 字符 → 写入本机剪贴板",
+                    text.chars().count()
+                );
             }
         }
         Payload::ClipboardImage { id, png } => {
-            if id.is_empty() {
+            let accepted = if id.is_empty() {
                 file_receiver.invalidate_clipboard_revision();
+                true
+            } else {
+                file_receiver.begin_clipboard_revision(id)
+            };
+            if accepted {
                 platform::clipboard_write_image(png);
-            } else if file_receiver.begin_clipboard_revision(id) {
-                platform::clipboard_write_image(png);
+                log::info!(
+                    "[CLIPBOARD] 收到对端图片 {} 字节 PNG → 写入本机剪贴板",
+                    png.len()
+                );
             }
         }
         Payload::ClipboardClear => {
             file_receiver.invalidate_clipboard_revision();
             platform::clipboard_clear();
+            log::info!("[CLIPBOARD] 收到对端 ClipboardClear → 清空本机剪贴板");
         }
         Payload::ClipboardFiles { id, paths, names } => {
             if paths.is_empty() && !id.is_empty() && !names.is_empty() {

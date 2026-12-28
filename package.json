@@ -1,6 +1,6 @@
 {
   "name": "ruiss",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "双机键鼠共享：鼠标跨屏、键盘共享、剪贴板同步",
   "scripts": {
     "tauri": "tauri",

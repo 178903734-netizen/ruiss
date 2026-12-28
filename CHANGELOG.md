@@ -1,5 +1,35 @@
 # CHANGELOG
 
+## 2026-12-28 — 外部暂停/恢复剪贴板同步（本机控制端口 + 对端 ClipboardPause）
+
+- 需求：Mac 群发脚本 wxx.py 推送期间要关掉 Ruiss 剪贴板同步，原来靠托盘菜单 +
+  截图 OCR 点设置窗口（一次 13–15 秒）且只关 Mac 端；改为两端一起暂停/恢复。
+- 新增本机 loopback 控制端口 `127.0.0.1:5210`（`src-tauri/src/control.rs`，只绑
+  loopback；可用 `RUISS_CONTROL_PORT` 覆盖，避开 5200/5300 跨机通道）。一行 JSON 请求
+  → 一行 JSON 响应：`{"cmd":"pause"}` / `{"cmd":"resume"}` / `{"cmd":"status"}` /
+  `{"cmd":"clipboard_pause","on":true|false}`；响应带 `paused`、`clipboardEnabled`、
+  `clipboardActive`、`connected`、`peerPaused`、`peerVersion`、`peerAck`、`version`。
+- 协议新增 Ctrl 消息 `Payload::ClipboardPause { on, ack }`（`core/protocol.rs`）：
+  发起端发 `ack=false`，对端应用后回 `ack=true`；发起端最多等 800ms 确认。
+  旧版对端不认识该变体会反序列化失败断链 → 两端必须同版本（0.2.1）一起升级。
+- 暂停语义（收发双向都停）：
+  - 本机立即 Drop `ClipboardSync` 停剪贴板监听；暂停期间 relink 也不启动
+    （`apply_link_config` 用 `clip_enabled && !clip_paused`）；
+  - 路由层（`run_incoming_router`）丢弃对端来的
+    `ClipboardText/Image/ImageStart/Chunk/End/Clear/Files`（`Payload::is_clipboard_sync`）；
+  - 恢复按各自 `settings.clipboard_enabled` 回到暂停前状态（原本关的仍关），
+    只启停剪贴板监听，不重启网络；暂停是运行期状态，不写 settings.json；
+  - 重连后本机若仍暂停，收到对端第一个 Heartbeat 时重新通知对端。
+- 版本 0.2.0 → 0.2.1（`Cargo.toml` / `tauri.conf.json` / `package.json` /
+  `package-lock.json`，两端同版本才能互通）。
+- Mac 群发脚本 `wxx.py`：`ruiss_clipboard_off()` / `ruiss_clipboard_restore()` 改为
+  调控制端口（毫秒级），删除托盘菜单 + OCR 界面自动化整段；`finally` 恢复逻辑不变。
+- 诊断/健壮性：
+  - `clipboard::handle_remote` 收到对端文本/图片/清空并写入本机时补对称日志
+    （与发送侧「本机复制文本/图片 → 发送对端」对应），便于暂停/恢复联调取证；
+  - Windows `start_clipboard_watcher` 建监听窗口失败时重试（暂停→立即恢复时
+    上一轮线程 `UnregisterClassW` 与新建窗竞态），建窗失败会 `log::warn`。
+
 ## 2026-12-26 — 修复 Windows `ruiss.exe` 随机崩溃（剪贴板 "PNG" 读取 memcpy 越界）
 
 - 现象：Windows 上 Ruiss 用着用着无提示退出。Application 日志 `Application Error 0xc0000005`，

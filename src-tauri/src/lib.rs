@@ -9,6 +9,7 @@
 //   网络 incoming → 路由任务 → Arbiter（令牌）→ 注入(platform)
 
 mod clipboard;
+mod control;
 mod core;
 mod file_transfer;
 mod net;
@@ -68,6 +69,9 @@ pub fn run() {
             )));
 
             app.manage(router.clone());
+
+            // 本机 loopback 控制端口：外部脚本可暂停/恢复剪贴板同步（两端一起）
+            control::spawn(router.clone());
 
             // 开机自启对齐：设置里开了就确保系统已注册（防升级/移动程序后注册失效）
             if router
@@ -211,6 +215,14 @@ struct RouterState {
     injector: Arc<platform::InputInjector>,
     /// 剪贴板同步器（Drop 即停止监听）
     clipboard: Option<clipboard::ClipboardSync>,
+    /// 外部暂停剪贴板同步（本机控制端口或对端 ClipboardPause 触发）。
+    /// 运行期状态，不写回 settings.json；暂停期间不启动监听，对端剪贴板消息也在
+    /// 路由层直接丢弃（收发双向都停）。恢复时按 settings.clipboard_enabled 回到暂停前状态。
+    clipboard_paused: bool,
+    /// 对端最近一次同步过来的暂停状态（收到 ClipboardPause / ack 时更新，未知为 None）。
+    peer_clipboard_paused: Option<bool>,
+    /// 收到对端 ClipboardPause ack 的计数器（本机控制命令等待确认用）。
+    clipboard_pause_ack_seq: u64,
     /// 文件发送器（无状态，可克隆）
     file_sender: Option<file_transfer::FileSender>,
     /// 文件接收器（处理对端 FileStart/Chunk/End）
@@ -257,6 +269,9 @@ impl RouterState {
             engine: None,
             injector,
             clipboard: None,
+            clipboard_paused: false,
+            peer_clipboard_paused: None,
+            clipboard_pause_ack_seq: 0,
             file_sender: None,
             file_receiver: None,
             tx_pointer_session: 0,
@@ -942,10 +957,44 @@ async fn run_incoming_router(
     let mut swallow_until_ctrl_up = false;
     let mut images = clipboard::image::ImageReceiver::default();
     while let Some(msg) = incoming.recv().await {
+        // 外部暂停期间：对端剪贴板内容在路由层整条丢弃（收、发双向都要停）。
+        if msg.payload.is_clipboard_sync() {
+            let paused = router
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clipboard_paused;
+            if paused {
+                // 不打印内容：暂停期间用户可能复制密码等敏感文本，日志只留事件。
+                log::info!("[CLIPBOARD] 剪贴板同步已暂停，丢弃对端剪贴板消息");
+                continue;
+            }
+        }
         match &msg.payload {
             Payload::Heartbeat { app_version, .. } => {
-                let mut r = router.lock().unwrap_or_else(|e| e.into_inner());
-                r.peer_app_version = app_version.clone();
+                let (resend_pause, net, name) = {
+                    let mut r = router.lock().unwrap_or_else(|e| e.into_inner());
+                    // 本次连接上的第一个心跳（relink 时 peer_app_version 已清空）：
+                    // 本机若仍处于暂停，就把暂停状态重新通知对端（防对端重启后丢状态）。
+                    let first_on_connection = r.peer_app_version.is_none();
+                    r.peer_app_version = app_version.clone();
+                    (
+                        first_on_connection && r.clipboard_paused,
+                        r.net.clone(),
+                        local_device_name(&r.settings.name),
+                    )
+                };
+                if resend_pause {
+                    if let Some(net) = net {
+                        log::info!("[CLIPBOARD] 对端连上时本机处于暂停，重新通知对端暂停");
+                        net.send_ctrl(Message::ctrl(
+                            &name,
+                            Payload::ClipboardPause {
+                                on: true,
+                                ack: false,
+                            },
+                        ));
+                    }
+                }
             }
             Payload::ControlKeepAlive {
                 session,
@@ -1306,6 +1355,40 @@ async fn run_incoming_router(
                     }
                 }
             }
+            Payload::ClipboardPause { on, ack } => {
+                // 外部暂停/恢复剪贴板同步：本机立即生效；首次请求还要回 ack 给发起端。
+                let (net, name, should_ack) = {
+                    let mut r = router.lock().unwrap_or_else(|e| e.into_inner());
+                    r.clipboard_paused = *on;
+                    r.peer_clipboard_paused = Some(*on);
+                    if *ack {
+                        r.clipboard_pause_ack_seq = r.clipboard_pause_ack_seq.wrapping_add(1);
+                    }
+                    (r.net.clone(), local_device_name(&r.settings.name), !*ack)
+                };
+                apply_clipboard_runtime(&router);
+                if should_ack {
+                    if let Some(net) = net {
+                        net.send_ctrl(Message::ctrl(
+                            &name,
+                            Payload::ClipboardPause {
+                                on: *on,
+                                ack: true,
+                            },
+                        ));
+                    }
+                }
+                log::info!(
+                    "[CLIPBOARD] 对端{}剪贴板同步（on={on}）",
+                    if *ack {
+                        if *on { "确认暂停" } else { "确认恢复" }
+                    } else if *on {
+                        "请求暂停"
+                    } else {
+                        "请求恢复"
+                    }
+                );
+            }
             Payload::DragOffer {
                 drag,
                 has_text,
@@ -1603,7 +1686,7 @@ async fn apply_link_config(
     router: &Arc<Mutex<RouterState>>,
     _app: &AppHandle,
 ) -> Result<(), String> {
-    let (peer_ip, layout, name, cross_enabled, clip_enabled) = {
+    let (peer_ip, layout, name, cross_enabled, clip_enabled, clip_paused) = {
         let r = match router.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -1614,6 +1697,7 @@ async fn apply_link_config(
             r.settings.name.trim().to_string(),
             r.settings.cross_screen_enabled,
             r.settings.clipboard_enabled,
+            r.clipboard_paused,
         )
     };
     let injector = {
@@ -1681,6 +1765,7 @@ async fn apply_link_config(
         r.engine = Some(start.engine);
         r.net = Some(handle.clone());
         r.peer_app_version = None;
+        r.peer_clipboard_paused = None;
         // 跨屏开关关闭时不建仲裁器（事件不再触发跨屏），网络保持连接
         r.arbiter = if cross_enabled {
             Some(Arbiter::new(layout))
@@ -1691,8 +1776,8 @@ async fn apply_link_config(
         let file_sender =
             file_transfer::FileSender::new(handle.clone(), name.clone(), _app.clone());
         r.file_sender = Some(file_sender.clone());
-        // 剪贴板同步：监听本机剪贴板变化发对端，剪贴板开关关闭时不启动
-        if clip_enabled {
+        // 剪贴板同步：监听本机剪贴板变化发对端；剪贴板开关关闭或外部暂停时不启动
+        if clipboard_should_run(clip_enabled, clip_paused) {
             let receiver = r
                 .file_receiver
                 .clone()
@@ -1716,9 +1801,73 @@ async fn apply_link_config(
     log::info!(
         "网络已启动：对端 {peer_ip}（跨屏{}，剪贴板{}）",
         if cross_enabled { "开启" } else { "已关闭" },
-        if clip_enabled { "开启" } else { "已关闭" }
+        if !clip_enabled {
+            "已关闭"
+        } else if clip_paused {
+            "已暂停"
+        } else {
+            "开启"
+        }
     );
     Ok(())
+}
+
+/// 本机剪贴板监听是否应该运行：外部暂停优先于设置；恢复后只看设置
+/// （原本 clipboardEnabled=false 的恢复后仍保持关，不会被外部暂停/恢复打开）。
+fn clipboard_should_run(clipboard_enabled: bool, paused: bool) -> bool {
+    clipboard_enabled && !paused
+}
+
+/// 本机机器名（消息 from 字段）：空名回退 "ruiss"（与 apply_link_config 一致）。
+fn local_device_name(raw: &str) -> String {
+    let name = raw.trim();
+    if name.is_empty() {
+        "ruiss".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// 按当前设置与外部暂停状态启动/停止本机剪贴板监听（不重启网络）。
+/// 恢复时只看 settings.clipboard_enabled：原本开关关闭的恢复后仍保持关。
+fn apply_clipboard_runtime(router: &Arc<Mutex<RouterState>>) {
+    let mut r = match router.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let should_run = clipboard_should_run(r.settings.clipboard_enabled, r.clipboard_paused);
+    if !should_run {
+        if r.clipboard.take().is_some() {
+            log::info!(
+                "[CLIPBOARD] 本机剪贴板监听已停止（{}）",
+                if r.clipboard_paused {
+                    "外部暂停"
+                } else {
+                    "设置关闭"
+                }
+            );
+        }
+        return;
+    }
+    if r.clipboard.is_some() {
+        return;
+    }
+    let (Some(net), Some(file_sender), Some(receiver)) = (
+        r.net.clone(),
+        r.file_sender.clone(),
+        r.file_receiver.clone(),
+    ) else {
+        log::warn!("[CLIPBOARD] 网络或文件通道未就绪，暂不启动剪贴板监听");
+        return;
+    };
+    let name = local_device_name(&r.settings.name);
+    r.clipboard = Some(clipboard::ClipboardSync::start(
+        name,
+        net,
+        file_sender,
+        receiver,
+    ));
+    log::info!("[CLIPBOARD] 本机剪贴板监听已启动（发送对端）");
 }
 
 // ======================== 设置（持久化到 app_data_dir/settings.json）=======================
@@ -2217,5 +2366,20 @@ mod control_lease_tests {
         let moving = Some(now - Duration::from_millis(100));
         assert!(udp_pointer_stalled(true, moving, now, 2500));
         assert!(!udp_pointer_stalled(true, moving, now, 500));
+    }
+}
+
+#[cfg(test)]
+mod clipboard_pause_tests {
+    use super::*;
+
+    #[test]
+    fn pause_blocks_sync_and_resume_keeps_disabled_setting_off() {
+        // 暂停期间即使设置开启也不监听（收发双向都停）
+        assert!(!clipboard_should_run(true, true));
+        assert!(!clipboard_should_run(false, true));
+        // 恢复后只看设置：原本关的仍保持关，原本开的重新监听
+        assert!(!clipboard_should_run(false, false));
+        assert!(clipboard_should_run(true, false));
     }
 }
